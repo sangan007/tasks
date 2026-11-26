@@ -1,0 +1,72 @@
+﻿name: Retail Data Pipeline CI/CD
+
+on:
+  push:
+    branches: [develop, qa, main]
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: 'Simulate failure for rollback test (true/false)'
+        required: false
+        default: 'false'
+
+env:
+  DATABRICKS_HOST: ${{ secrets.DATABRICKS_HOST }}
+  DATABRICKS_CLIENT_ID: ${{ secrets.DATABRICKS_CLIENT_ID }}
+  DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install pytest
+          PYTHONPATH=src pytest tests/test_customer_validation.py -v
+
+  deploy-dev:
+    needs: unit-tests
+    runs-on: ubuntu-latest
+    environment: DEV
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - run: |
+          databricks workspace import /Workspace/retail-pipeline/sales_etl_notebook --file notebooks/sales_etl_notebook.py --language PYTHON --overwrite
+          databricks jobs run-now ${{ secrets.DATABRICKS_JOB_ID }}
+
+  deploy-qa:
+    needs: deploy-dev
+    if: github.ref == 'refs/heads/qa' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: QA
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - run: |
+          databricks workspace import /Workspace/retail-pipeline/sales_etl_notebook --file notebooks/sales_etl_notebook.py --language PYTHON --overwrite
+          databricks jobs run-now ${{ secrets.DATABRICKS_JOB_ID }}
+
+  deploy-prod:
+    needs: deploy-qa
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: PROD
+    steps:
+      - uses: actions/checkout@v4
+      - uses: databricks/setup-cli@main
+      - name: Backup Stable Notebook
+        run: databricks workspace export /Workspace/retail-pipeline/sales_etl_notebook --file /tmp/backup_notebook.py || true
+      - name: Deploy & Run PROD Job
+        run: |
+          if [ "${{ github.event.inputs.simulate_failure }}" == "true" ]; then exit 1; fi
+          databricks workspace import /Workspace/retail-pipeline/sales_etl_notebook --file notebooks/sales_etl_notebook.py --language PYTHON --overwrite
+          databricks jobs run-now ${{ secrets.DATABRICKS_JOB_ID }}
+      - name: Auto-Rollback on Failure
+        if: failure()
+        run: |
+          databricks workspace import /Workspace/retail-pipeline/sales_etl_notebook --file /tmp/backup_notebook.py --language PYTHON --overwrite
+          databricks jobs run-now ${{ secrets.DATABRICKS_JOB_ID }}
